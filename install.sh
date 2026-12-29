@@ -1,10 +1,10 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────────────────
-# KRONOS Protocol Node — Installation Script v0.2.1
+# KRONOS Protocol Node — Installation Script v0.3.0
 #
 # Permissioned post-quantum L1 network.
 # Two-phase install:
-#   Phase 1 (bootstrap):  generates Dilithium3 keypair + cert-request JSON
+#   Phase 1 (bootstrap):  generates ML-DSA-65 (FIPS 204) keypair + cert-request JSON
 #   Phase 2 (finalize):   installs your signed NodeCert and starts the service
 #
 # Usage:
@@ -18,18 +18,18 @@
 
 set -euo pipefail
 
-KRONOS_VERSION="0.2.1"
+KRONOS_VERSION="0.3.0"
 RELEASE_URL="https://github.com/Ohaass/kronos-node-release/releases/download/v${KRONOS_VERSION}"
 TRUST_BUNDLE_URL="https://raw.githubusercontent.com/Ohaass/kronos-node-release/main/trust-bundle.bin"
-TRUST_BUNDLE_SHA256="ef6a28a3fff77229839150ebbd968446e91777c9ba70b72b0e2cb991f19ef893"
+TRUST_BUNDLE_SHA256="b8b3ff6f4442f7c5302eee04bcec4193dce829b1c38a112be27727f56e6bc0a9"
 CHAIN_ID="kros-mainnet"
 P2P_PORT="9000"
 METRICS_PORT="9100"
 CONTACT_EMAIL="info@kroscripto.com"
 
-INSTALL_DIR="/opt/kronos/v0.2.1"
-CONFIG_DIR="/etc/kronos/v0.2.1"
-DATA_DIR="/var/lib/kronos/v0.2.1"
+INSTALL_DIR="/opt/kronos/v${KRONOS_VERSION}"
+CONFIG_DIR="/etc/kronos/v${KRONOS_VERSION}"
+DATA_DIR="/var/lib/kronos/v${KRONOS_VERSION}"
 SECURE_KEYGEN_OUT="/root/.kronos-keygen-output"   # only root-readable, mode 600
 
 BOOTSTRAP_PEERS=(
@@ -101,9 +101,9 @@ phase_bootstrap() {
   require_ubuntu
   require_resources
 
-  info "Installing system dependencies (curl, jq, ufw, ca-certificates)..."
+  info "Installing system dependencies (curl, jq, ufw, ca-certificates, xxd)..."
   apt-get update -q
-  apt-get install -y -q curl jq ufw ca-certificates >/dev/null
+  apt-get install -y -q curl jq ufw ca-certificates xxd >/dev/null
   ok "Dependencies installed"
 
   info "Creating directory structure..."
@@ -132,7 +132,7 @@ phase_bootstrap() {
     --bundle  "$CONFIG_DIR/trust-bundle.bin" \
     > /dev/null \
     || error "kros-ca signature verification FAILED. Aborting."
-  ok "kros-ca verified (Dilithium3 + SHA3-256)"
+  ok "kros-ca verified (ML-DSA-65 + SLH-DSA hybrid, SHA3-256)"
 
   # ── kronos-node binary ───
   info "Downloading kronos-node v${KRONOS_VERSION} binary..."
@@ -140,62 +140,63 @@ phase_bootstrap() {
   download_to "${RELEASE_URL}/kronos-node-linux-x86_64.sig" "$INSTALL_DIR/kronos-node.sig"
   chmod 755 "$INSTALL_DIR/kronos-node"
 
-  info "Verifying kronos-node binary signature (Dilithium3 + SHA3-256)..."
+  info "Verifying kronos-node binary signature (ML-DSA-65 + SLH-DSA hybrid)..."
   "$INSTALL_DIR/kros-ca" verify-file \
     --in-file "$INSTALL_DIR/kronos-node" \
     --sig     "$INSTALL_DIR/kronos-node.sig" \
     --bundle  "$CONFIG_DIR/trust-bundle.bin" \
     > /dev/null \
     || error "kronos-node signature verification FAILED. Aborting."
-  ok "kronos-node verified (Dilithium3 + SHA3-256)"
+  ok "kronos-node verified (ML-DSA-65 + SLH-DSA hybrid, SHA3-256)"
 
   local reported_version
   reported_version=$("$INSTALL_DIR/kronos-node" --version 2>/dev/null | tr -d '\n')
   ok "Binary version: $reported_version"
 
-  # ── kros-wallet binary (new in v0.2.1) ───
+  # ── kros-wallet binary ───
   info "Downloading kros-wallet v${KRONOS_VERSION} binary..."
   download_to "${RELEASE_URL}/kros-wallet-linux-x86_64"     "$INSTALL_DIR/kros-wallet"
   download_to "${RELEASE_URL}/kros-wallet-linux-x86_64.sig" "$INSTALL_DIR/kros-wallet.sig"
   chmod 755 "$INSTALL_DIR/kros-wallet"
 
-  info "Verifying kros-wallet binary signature (Dilithium3 + SHA3-256)..."
+  info "Verifying kros-wallet binary signature (ML-DSA-65 + SLH-DSA hybrid)..."
   "$INSTALL_DIR/kros-ca" verify-file \
     --in-file "$INSTALL_DIR/kros-wallet" \
     --sig     "$INSTALL_DIR/kros-wallet.sig" \
     --bundle  "$CONFIG_DIR/trust-bundle.bin" \
+    > /dev/null \
     || error "kros-wallet signature verification FAILED. Aborting."
-  ok "kros-wallet verified (Dilithium3 + SHA3-256)"
+  ok "kros-wallet verified (ML-DSA-65 + SLH-DSA hybrid, SHA3-256)"
 
-  # ── Migration: reuse an existing v0.2.0 identity if present ───
+  # ── Previous installs (v0.2.x) ───
   #
-  # The 4 production Hetzner nodes already have a Dilithium3 identity
-  # and a signed NodeCert from the v0.2.0 install. The cert is signed
-  # by the intermediate over the node's pubkey + node_id + chain_id —
-  # none of which change across the v0.2.0 -> v0.2.1 upgrade. So we
-  # reuse the existing key and cert rather than regenerating identity
-  # (which would require getting a brand-new cert signed).
-  local OLD_CONFIG_DIR="/etc/kronos/v0.2.0"
-  if [ -f "$OLD_CONFIG_DIR/node.key" ] && [ -f "$OLD_CONFIG_DIR/node.cert" ]; then
-    info "Detected existing v0.2.0 identity at $OLD_CONFIG_DIR"
-    info "Migrating key + cert to v0.2.1 (preserving node identity)..."
-    cp "$OLD_CONFIG_DIR/node.key"  "$CONFIG_DIR/node.key"
-    cp "$OLD_CONFIG_DIR/node.cert" "$CONFIG_DIR/node.cert"
-    chmod 600 "$CONFIG_DIR/node.key"
-    chmod 644 "$CONFIG_DIR/node.cert"
-    # Also carry over the cert-request.json for reference if present.
-    if [ -f "$OLD_CONFIG_DIR/cert-request.json" ]; then
-      cp "$OLD_CONFIG_DIR/cert-request.json" "$CONFIG_DIR/cert-request.json"
+  # v0.3.0 is a regenesis: new signature algorithm (ML-DSA-65, FIPS 204),
+  # new address format and a new root/intermediate PKI. A v0.2.x node key
+  # (Dilithium3) and NodeCert are NOT valid on the v0.3.0 network, so they
+  # are never reused. The old directories are left untouched; the systemd
+  # unit is replaced by --finalize.
+  local old_ver
+  for old_ver in 0.2.0 0.2.1; do
+    if [ -f "/etc/kronos/v${old_ver}/node.key" ]; then
+      warn "Found a v${old_ver} identity in /etc/kronos/v${old_ver} — it is NOT valid on v0.3.0."
+      warn "A new ML-DSA-65 identity and a new NodeCert are required (old files are left untouched)."
     fi
-    ok "Identity migrated from v0.2.0. Skipping keygen + cert-request."
-    warn "This node already has a signed cert — no need to request a new one."
-    warn "Proceed directly to: sudo bash install.sh --finalize $CONFIG_DIR/node.cert"
-    info "(The migrated cert is already in place; --finalize will validate and start the service.)"
+  done
+
+  # Re-running phase 1 must never overwrite an identity already created
+  # for v0.3.0 (its cert may already be requested or issued).
+  if [ -f "$CONFIG_DIR/node.key" ]; then
+    warn "A v${KRONOS_VERSION} node key already exists at $CONFIG_DIR/node.key — not regenerating."
+    if [ -f "$CONFIG_DIR/node.cert" ]; then
+      warn "A cert is already present. Run: sudo bash install.sh --finalize $CONFIG_DIR/node.cert"
+    else
+      warn "Send $CONFIG_DIR/cert-request.json to $CONTACT_EMAIL if you have not done so yet."
+    fi
     return 0
   fi
 
-  # ── Generate Dilithium3 keypair ───
-  info "Generating Dilithium3 keypair (this is your node's identity)..."
+  # ── Generate ML-DSA-65 keypair ───
+  info "Generating ML-DSA-65 keypair (this is your node's identity)..."
   # Capture full output to a root-only file to avoid leaking SecretKey to terminal
   umask 077
   "$INSTALL_DIR/kronos-node" --keygen > "$SECURE_KEYGEN_OUT" 2>&1
@@ -211,11 +212,15 @@ phase_bootstrap() {
   [ -n "$kros_address" ] || error "Failed to parse Address from keygen output"
   [ -n "$pubkey_hex" ] || error "Failed to parse PublicKey from keygen output"
   [ -n "$privkey_hex" ] || error "Failed to parse SecretKey from keygen output"
-  [ "${#privkey_hex}" -ge 8000 ] || error "SecretKey hex looks too short (got ${#privkey_hex} chars)"
+  # v0.3.0: the secret key is the 32-byte FIPS 204 seed (64 hex chars),
+  # the public key is 1952 bytes (3904 hex chars).
+  [ "${#privkey_hex}" -eq 64 ] || error "SecretKey must be 64 hex chars (32-byte seed), got ${#privkey_hex}"
+  [ "${#pubkey_hex}" -eq 3904 ] || error "PublicKey must be 3904 hex chars (1952 bytes), got ${#pubkey_hex}"
+  [[ "$kros_address" == kros1q* ]] || error "Unexpected address format: $kros_address"
 
   ok "Keypair generated (address: $kros_address)"
 
-  # ── Store private key in PEM format expected by kronos-node v0.2.1 ───
+  # ── Store private key in PEM format expected by kronos-node v0.3.0 ───
   info "Storing private key in PEM format at $CONFIG_DIR/node.key..."
   {
     echo "-----BEGIN KRONOS NODE KEY-----"
@@ -344,7 +349,7 @@ phase_finalize() {
   # ── Determine node_id and public_ip ───
   #
   # Prefer cert-request.json when present (fresh installs). When it's
-  # absent (e.g. a node migrated from v0.2.0 whose cert-request was
+  # absent (e.g. a node whose cert-request.json was
   # not retained), derive node_id from the signed cert itself — it's
   # an authenticated field — and auto-detect the public IP the same
   # way bootstrap does.
@@ -482,7 +487,7 @@ Usage:
   sudo bash install.sh --help                     Show this help
 
 Workflow:
-  1. Run phase 1 — generates keypair, downloads + verifies binaries with Dilithium3.
+  1. Run phase 1 — generates keypair, downloads + verifies binaries (ML-DSA-65 + SLH-DSA).
   2. Email $CONFIG_DIR/cert-request.json to $CONTACT_EMAIL.
   3. Wait for signed NodeCert reply.
   4. Save the .cert file to your server.
